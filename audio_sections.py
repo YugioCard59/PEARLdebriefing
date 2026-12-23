@@ -7,10 +7,17 @@
 #        speech via Voice Activity Detection (VAD) and local Whisper
 #        transcription, modeled after `app.py` and `skills_engine.py`.
 #
-#        Includes 6 structured logic placeholders (`section_1_logic`
-#        through `section_6_logic`) where you can later plug in your
-#        custom PEARLS debriefing evaluation logic. Each captured
-#        utterance/segment is timestamped and tracked against a
+#        Includes 6 structured PEARLS step logic hooks:
+#        1. setting_the_scene_step (Prebriefing / Setting the Scene & Ground Rules)
+#        2. reactions_step (PEARLS Phase 1: Reactions)
+#        3. description_step (PEARLS Phase 2: Description)
+#        4. analysis_step (PEARLS Phase 3: Analysis — Blended Self-Assessment,
+#           Advocacy-Inquiry, and Directive Teaching)
+#        5. summary_application_step (PEARLS Phase 4: Summary & Application)
+#        6. pacing_time_allocation_step (Debrief Pacing, Time Allocation &
+#           Facilitation Balance)
+#
+#        Each captured utterance/segment is timestamped and tracked against a
 #        configurable required/allocated total time (`allocated_seconds`),
 #        which defaults to `None` until you supply a value later and
 #        computes elapsed time vs. allocated time (`elapsed - allocated`).
@@ -33,15 +40,12 @@ from datetime import datetime
 import html
 import json
 from pathlib import Path
-import queue
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
-import sounddevice as sd
 
 from skills_engine import (
     NURSING_INITIAL_PROMPT,
@@ -64,6 +68,9 @@ from skills_engine import (
 #        @var STOP_DEBRIEF_PATTERN (re.Pattern): Case-insensitive word-
 #             boundary pattern matching "stop debrief" or "stop program"
 #             so spoken stop cues end live capture cleanly.
+#        @var PEARLS_STEP_SPECS (List[Tuple[str, str]]): Ordered list of
+#             `(step_key, step_label)` pairs for the 6 PEARLS evaluation
+#             steps in this skeleton.
 # - ************************************************* */
 ALLOWED_AUDIO_EXTENSIONS: set[str] = {
     ".mp3",
@@ -78,18 +85,27 @@ STOP_DEBRIEF_PATTERN = re.compile(
     r"\b(?:stop\s+debrief|stop\s+program)\b",
     re.IGNORECASE,
 )
+PEARLS_STEP_SPECS: List[Tuple[str, str]] = [
+    ("setting_the_scene_step", "Setting the Scene & Ground Rules"),
+    ("reactions_step", "Reactions Phase (Emotional Decompression)"),
+    ("description_step", "Description Phase (Shared Mental Model)"),
+    ("analysis_step", "Analysis Phase (Blended Debriefing Strategies)"),
+    ("summary_application_step", "Summary & Application Phase (Clinical Transfer)"),
+    ("pacing_time_allocation_step", "Pacing, Time Allocation & Facilitation"),
+]
 
 
 # /* *************************************************
-#        TIMESTAMPED UTTERANCE & SECTION TIMING MODELS
+#        TIMESTAMPED UTTERANCE MODEL
 #
 #        @param timestamp_str (str): Wall-clock or relative timestamp
 #               label (e.g., "14:05:12" or "00:01:15").
 #        @param elapsed_seconds (float): Seconds elapsed from the start
 #               of the debriefing session when this entry was recorded.
 #        @param text (str): Transcribed speech text for the utterance.
-#        @param section_id (Optional[int]): Optional section number (1..6)
-#               assigned to this utterance once logic is applied.
+#        @param pearls_step (Optional[str]): Optional PEARLS step key
+#               (e.g., `"reactions_step"`) associated with this utterance
+#               once logic is applied.
 #        @note: Stores both human-readable timestamps and numeric
 #        `elapsed_seconds` so total elapsed time and time-vs-allocation
 #        differences can be calculated accurately without parsing strings.
@@ -101,35 +117,38 @@ class TimestampedUtterance:
     timestamp_str: str
     elapsed_seconds: float
     text: str
-    section_id: Optional[int] = None
+    pearls_step: Optional[str] = None
 
 
 # /* *************************************************
-#        SECTION LOGIC RESULT & TIMING SUMMARY MODELS
+#        PEARLS STEP EVALUATION RESULT MODEL
 #
-#        @param section_number (int): Identifier from 1 to 6 matching
-#               the six customizable logic sections.
-#        @param section_name (str): Human-readable label for the section.
+#        @param step_key (str): Identifier matching the PEARLS step method
+#               name (e.g., `"setting_the_scene_step"`).
+#        @param step_label (str): Human-readable title for the PEARLS step.
+#        @param step_order (int): 1-based sequence index (1..6).
 #        @param start_elapsed_seconds (Optional[float]): Elapsed seconds
-#               at the start of this section (if recorded).
+#               at the start of this step evaluation (if recorded).
 #        @param end_elapsed_seconds (Optional[float]): Elapsed seconds
-#               at the end of this section (if recorded).
-#        @param duration_seconds (float): Time spent in this section.
-#        @param status (str): Placeholder status (e.g., "SKELETON_READY",
-#               "EVALUATED", or "PENDING_LOGIC").
+#               at the end of this step evaluation (if recorded).
+#        @param duration_seconds (float): Time spent executing this step
+#               evaluation hook.
+#        @param status (str): Evaluation state (e.g., `"PENDING_CUSTOM_LOGIC"`
+#               or `"EVALUATED"`).
 #        @param notes (Dict[str, Any]): Flexible dictionary to hold
-#               section-specific outputs once you implement your logic.
+#               step-specific findings once you implement your logic.
 # - ************************************************* */
 @dataclass
-class SectionEvaluationResult:
-    """Holds timing and placeholder/custom logic output for one of 6 sections."""
+class PearlsStepEvaluationResult:
+    """Holds timing and placeholder/custom logic output for one PEARLS step."""
 
-    section_number: int
-    section_name: str
+    step_key: str
+    step_label: str
+    step_order: int
     start_elapsed_seconds: Optional[float] = None
     end_elapsed_seconds: Optional[float] = None
     duration_seconds: float = 0.0
-    status: str = "SKELETON_READY"
+    status: str = "PENDING_CUSTOM_LOGIC"
     notes: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -367,7 +386,6 @@ def decode_audio_file_to_float32(
             "Audio decoding requires 'ffmpeg' installed on the system PATH."
         )
 
-    # Explicitly disable protocols/network/playlist demuxers where applicable via safe args
     cmd = [
         ffmpeg_bin,
         "-nostdin",
@@ -635,185 +653,209 @@ class DebriefAudioIngestor:
 
 
 # /* *************************************************
-#        PEARLS 6-SECTION DEBRIEFING LOGIC SKELETON
+#        PEARLS STEP EVALUATION PIPELINE SKELETON
 #
-#        @param section_names (Optional[List[str]]): Custom titles for the
-#               6 sections if desired.
-#        @note: Provides 6 explicit hooks (`section_1_logic` through
-#        `section_6_logic`) where you can later add your custom PEARLS
-#        debriefing evaluation rules, rubric checks, or scoring logic.
-#        Each section tracks its own elapsed duration and returns a
-#        `SectionEvaluationResult` object.
+#        @param step_labels (Optional[Dict[str, str]]): Optional mapping
+#               overriding human-readable labels for any PEARLS step key.
+#        @note: Provides 6 explicit PEARLS step logic hooks:
+#        - `setting_the_scene_step`
+#        - `reactions_step`
+#        - `description_step`
+#        - `analysis_step`
+#        - `summary_application_step`
+#        - `pacing_time_allocation_step`
+#        Each step tracks its own elapsed duration and returns a
+#        `PearlsStepEvaluationResult` object.
 # - ************************************************* */
-class PearlsSixSectionDebriefPipeline:
-    """Skeleton orchestrator with 6 logic sections and elapsed vs. allocated time."""
+class PearlsDebriefEvaluationPipeline:
+    """Skeleton orchestrator with named PEARLS step hooks and elapsed vs. allocated time."""
 
-    def __init__(self, section_names: Optional[List[str]] = None) -> None:
-        default_names = [
-            "Section 1: Reactions & Decompression",
-            "Section 2: Description & Shared Mental Model",
-            "Section 3: Analysis — Learner Self-Assessment",
-            "Section 4: Analysis — Focused Facilitation & Directive Teaching",
-            "Section 5: Summary & Clinical Application",
-            "Section 6: Pacing, Time Allocation & Overall Facilitation",
-        ]
-        self.section_names = (
-            section_names if (section_names and len(section_names) == 6) else default_names
-        )
+    def __init__(self, step_labels: Optional[Dict[str, str]] = None) -> None:
+        label_map = dict(PEARLS_STEP_SPECS)
+        if isinstance(step_labels, dict):
+            for key, custom_label in step_labels.items():
+                if key in label_map and isinstance(custom_label, str) and custom_label.strip():
+                    label_map[key] = _sanitize_log_text(custom_label)
+        self.step_labels: Dict[str, str] = label_map
 
     # /* *************************************************
-    #        SECTION 1 LOGIC HOOK (PLACEHOLDER)
+    #        SETTING THE SCENE STEP LOGIC HOOK (PLACEHOLDER)
     #
     #        @param utterances (List[TimestampedUtterance]): Timestamped
     #               utterances captured during the session.
     #        @param context (Dict[str, Any]): Optional metadata (e.g.,
     #               scenario type, nursing student level, custom config).
-    #        @return SectionEvaluationResult: Placeholder/custom result for
-    #                Section 1 including timing metadata.
+    #        @return PearlsStepEvaluationResult: Placeholder/custom result for
+    #                `setting_the_scene_step` including timing metadata.
     #        @note: TODO (Future Logic): Add your custom evaluation logic
-    #        for Section 1 here.
+    #        for setting the scene / prebriefing ground rules here.
     # - ************************************************* */
-    def section_1_logic(
+    def setting_the_scene_step(
         self,
         utterances: List[TimestampedUtterance],
         context: Dict[str, Any],
-    ) -> SectionEvaluationResult:
-        """Placeholder logic hook for Section 1."""
-        # TODO: Apply your custom logic for Section 1 here.
-        return SectionEvaluationResult(
-            section_number=1,
-            section_name=self.section_names[0],
+    ) -> PearlsStepEvaluationResult:
+        """Placeholder logic hook for `setting_the_scene_step`."""
+        # TODO: Apply your custom logic for setting_the_scene_step here.
+        return PearlsStepEvaluationResult(
+            step_key="setting_the_scene_step",
+            step_label=self.step_labels["setting_the_scene_step"],
+            step_order=1,
             status="PENDING_CUSTOM_LOGIC",
-            notes={"utterance_count": len(utterances), "logic_hook": "section_1_logic"},
+            notes={
+                "utterance_count": len(utterances),
+                "pearls_step": "setting_the_scene_step",
+            },
         )
 
     # /* *************************************************
-    #        SECTION 2 LOGIC HOOK (PLACEHOLDER)
+    #        REACTIONS STEP LOGIC HOOK (PLACEHOLDER)
     #
     #        @param utterances (List[TimestampedUtterance]): Timestamped
     #               utterances captured during the session.
     #        @param context (Dict[str, Any]): Optional metadata.
-    #        @return SectionEvaluationResult: Placeholder/custom result for
-    #                Section 2 including timing metadata.
+    #        @return PearlsStepEvaluationResult: Placeholder/custom result for
+    #                `reactions_step` including timing metadata.
     #        @note: TODO (Future Logic): Add your custom evaluation logic
-    #        for Section 2 here.
+    #        for PEARLS Phase 1 (Reactions / emotional decompression) here.
     # - ************************************************* */
-    def section_2_logic(
+    def reactions_step(
         self,
         utterances: List[TimestampedUtterance],
         context: Dict[str, Any],
-    ) -> SectionEvaluationResult:
-        """Placeholder logic hook for Section 2."""
-        # TODO: Apply your custom logic for Section 2 here.
-        return SectionEvaluationResult(
-            section_number=2,
-            section_name=self.section_names[1],
+    ) -> PearlsStepEvaluationResult:
+        """Placeholder logic hook for `reactions_step`."""
+        # TODO: Apply your custom logic for reactions_step here.
+        return PearlsStepEvaluationResult(
+            step_key="reactions_step",
+            step_label=self.step_labels["reactions_step"],
+            step_order=2,
             status="PENDING_CUSTOM_LOGIC",
-            notes={"utterance_count": len(utterances), "logic_hook": "section_2_logic"},
+            notes={
+                "utterance_count": len(utterances),
+                "pearls_step": "reactions_step",
+            },
         )
 
     # /* *************************************************
-    #        SECTION 3 LOGIC HOOK (PLACEHOLDER)
+    #        DESCRIPTION STEP LOGIC HOOK (PLACEHOLDER)
     #
     #        @param utterances (List[TimestampedUtterance]): Timestamped
     #               utterances captured during the session.
     #        @param context (Dict[str, Any]): Optional metadata.
-    #        @return SectionEvaluationResult: Placeholder/custom result for
-    #                Section 3 including timing metadata.
+    #        @return PearlsStepEvaluationResult: Placeholder/custom result for
+    #                `description_step` including timing metadata.
     #        @note: TODO (Future Logic): Add your custom evaluation logic
-    #        for Section 3 here.
+    #        for PEARLS Phase 2 (Description / shared mental model) here.
     # - ************************************************* */
-    def section_3_logic(
+    def description_step(
         self,
         utterances: List[TimestampedUtterance],
         context: Dict[str, Any],
-    ) -> SectionEvaluationResult:
-        """Placeholder logic hook for Section 3."""
-        # TODO: Apply your custom logic for Section 3 here.
-        return SectionEvaluationResult(
-            section_number=3,
-            section_name=self.section_names[2],
+    ) -> PearlsStepEvaluationResult:
+        """Placeholder logic hook for `description_step`."""
+        # TODO: Apply your custom logic for description_step here.
+        return PearlsStepEvaluationResult(
+            step_key="description_step",
+            step_label=self.step_labels["description_step"],
+            step_order=3,
             status="PENDING_CUSTOM_LOGIC",
-            notes={"utterance_count": len(utterances), "logic_hook": "section_3_logic"},
+            notes={
+                "utterance_count": len(utterances),
+                "pearls_step": "description_step",
+            },
         )
 
     # /* *************************************************
-    #        SECTION 4 LOGIC HOOK (PLACEHOLDER)
+    #        ANALYSIS STEP LOGIC HOOK (PLACEHOLDER)
     #
     #        @param utterances (List[TimestampedUtterance]): Timestamped
     #               utterances captured during the session.
     #        @param context (Dict[str, Any]): Optional metadata.
-    #        @return SectionEvaluationResult: Placeholder/custom result for
-    #                Section 4 including timing metadata.
+    #        @return PearlsStepEvaluationResult: Placeholder/custom result for
+    #                `analysis_step` including timing metadata.
     #        @note: TODO (Future Logic): Add your custom evaluation logic
-    #        for Section 4 here.
+    #        for PEARLS Phase 3 (Analysis: self-assessment, advocacy-inquiry,
+    #        and directive teaching) here.
     # - ************************************************* */
-    def section_4_logic(
+    def analysis_step(
         self,
         utterances: List[TimestampedUtterance],
         context: Dict[str, Any],
-    ) -> SectionEvaluationResult:
-        """Placeholder logic hook for Section 4."""
-        # TODO: Apply your custom logic for Section 4 here.
-        return SectionEvaluationResult(
-            section_number=4,
-            section_name=self.section_names[3],
+    ) -> PearlsStepEvaluationResult:
+        """Placeholder logic hook for `analysis_step`."""
+        # TODO: Apply your custom logic for analysis_step here.
+        return PearlsStepEvaluationResult(
+            step_key="analysis_step",
+            step_label=self.step_labels["analysis_step"],
+            step_order=4,
             status="PENDING_CUSTOM_LOGIC",
-            notes={"utterance_count": len(utterances), "logic_hook": "section_4_logic"},
+            notes={
+                "utterance_count": len(utterances),
+                "pearls_step": "analysis_step",
+            },
         )
 
     # /* *************************************************
-    #        SECTION 5 LOGIC HOOK (PLACEHOLDER)
+    #        SUMMARY & APPLICATION STEP LOGIC HOOK (PLACEHOLDER)
     #
     #        @param utterances (List[TimestampedUtterance]): Timestamped
     #               utterances captured during the session.
     #        @param context (Dict[str, Any]): Optional metadata.
-    #        @return SectionEvaluationResult: Placeholder/custom result for
-    #                Section 5 including timing metadata.
+    #        @return PearlsStepEvaluationResult: Placeholder/custom result for
+    #                `summary_application_step` including timing metadata.
     #        @note: TODO (Future Logic): Add your custom evaluation logic
-    #        for Section 5 here.
+    #        for PEARLS Phase 4 (Summary & clinical application) here.
     # - ************************************************* */
-    def section_5_logic(
+    def summary_application_step(
         self,
         utterances: List[TimestampedUtterance],
         context: Dict[str, Any],
-    ) -> SectionEvaluationResult:
-        """Placeholder logic hook for Section 5."""
-        # TODO: Apply your custom logic for Section 5 here.
-        return SectionEvaluationResult(
-            section_number=5,
-            section_name=self.section_names[4],
+    ) -> PearlsStepEvaluationResult:
+        """Placeholder logic hook for `summary_application_step`."""
+        # TODO: Apply your custom logic for summary_application_step here.
+        return PearlsStepEvaluationResult(
+            step_key="summary_application_step",
+            step_label=self.step_labels["summary_application_step"],
+            step_order=5,
             status="PENDING_CUSTOM_LOGIC",
-            notes={"utterance_count": len(utterances), "logic_hook": "section_5_logic"},
+            notes={
+                "utterance_count": len(utterances),
+                "pearls_step": "summary_application_step",
+            },
         )
 
     # /* *************************************************
-    #        SECTION 6 LOGIC HOOK (PLACEHOLDER)
+    #        PACING & TIME ALLOCATION STEP LOGIC HOOK (PLACEHOLDER)
     #
     #        @param utterances (List[TimestampedUtterance]): Timestamped
     #               utterances captured during the session.
     #        @param context (Dict[str, Any]): Optional metadata.
-    #        @return SectionEvaluationResult: Placeholder/custom result for
-    #                Section 6 including timing metadata.
+    #        @return PearlsStepEvaluationResult: Placeholder/custom result for
+    #                `pacing_time_allocation_step` including timing metadata.
     #        @note: TODO (Future Logic): Add your custom evaluation logic
-    #        for Section 6 here.
+    #        for debrief pacing, time allocation, and facilitation here.
     # - ************************************************* */
-    def section_6_logic(
+    def pacing_time_allocation_step(
         self,
         utterances: List[TimestampedUtterance],
         context: Dict[str, Any],
-    ) -> SectionEvaluationResult:
-        """Placeholder logic hook for Section 6."""
-        # TODO: Apply your custom logic for Section 6 here.
-        return SectionEvaluationResult(
-            section_number=6,
-            section_name=self.section_names[5],
+    ) -> PearlsStepEvaluationResult:
+        """Placeholder logic hook for `pacing_time_allocation_step`."""
+        # TODO: Apply your custom logic for pacing_time_allocation_step here.
+        return PearlsStepEvaluationResult(
+            step_key="pacing_time_allocation_step",
+            step_label=self.step_labels["pacing_time_allocation_step"],
+            step_order=6,
             status="PENDING_CUSTOM_LOGIC",
-            notes={"utterance_count": len(utterances), "logic_hook": "section_6_logic"},
+            notes={
+                "utterance_count": len(utterances),
+                "pearls_step": "pacing_time_allocation_step",
+            },
         )
 
     # /* *************************************************
-    #        EXECUTE ALL 6 SECTIONS & TIMING SUMMARY
+    #        EXECUTE ALL PEARLS STEPS & TIMING SUMMARY
     #
     #        @param start_dt (datetime): Session start timestamp.
     #        @param end_dt (datetime): Session end timestamp.
@@ -824,12 +866,12 @@ class PearlsSixSectionDebriefPipeline:
     #        @param context (Optional[Dict[str, Any]]): Optional session
     #               context dictionary.
     #        @return Dict[str, Any]: Structured skeleton output containing
-    #                `timing_summary`, `sections` (1..6), and `utterances`.
-    #        @note: Runs `section_1_logic` through `section_6_logic`, measures
-    #        each section's execution duration, and computes total elapsed
+    #                `timing_summary`, `pearls_steps`, and `utterances`.
+    #        @note: Runs each PEARLS step hook in order, measures each
+    #        step hook's execution duration, and computes total elapsed
     #        time minus `required_allocated_seconds`.
     # - ************************************************* */
-    def run_all_sections(
+    def run_all_pearls_steps(
         self,
         start_dt: datetime,
         end_dt: datetime,
@@ -837,33 +879,34 @@ class PearlsSixSectionDebriefPipeline:
         required_allocated_seconds: Optional[float] = None,
         context: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Runs all 6 section hooks and builds the time tracking summary."""
+        """Runs all PEARLS step hooks and builds the time tracking summary."""
         safe_context = dict(context) if isinstance(context, dict) else {}
         hooks = [
-            self.section_1_logic,
-            self.section_2_logic,
-            self.section_3_logic,
-            self.section_4_logic,
-            self.section_5_logic,
-            self.section_6_logic,
+            self.setting_the_scene_step,
+            self.reactions_step,
+            self.description_step,
+            self.analysis_step,
+            self.summary_application_step,
+            self.pacing_time_allocation_step,
         ]
 
-        section_results: List[Dict[str, Any]] = []
+        step_results: List[Dict[str, Any]] = []
         for hook in hooks:
-            sec_start = datetime.now()
-            sec_start_elapsed = round((sec_start - start_dt).total_seconds(), 3)
+            step_start = datetime.now()
+            step_start_elapsed = round((step_start - start_dt).total_seconds(), 3)
             result = hook(utterances=utterances, context=safe_context)
-            sec_end = datetime.now()
-            sec_end_elapsed = round((sec_end - start_dt).total_seconds(), 3)
-            sec_duration = round(max(0.0, (sec_end - sec_start).total_seconds()), 3)
+            step_end = datetime.now()
+            step_end_elapsed = round((step_end - start_dt).total_seconds(), 3)
+            step_duration = round(max(0.0, (step_end - step_start).total_seconds()), 3)
 
-            result.start_elapsed_seconds = sec_start_elapsed
-            result.end_elapsed_seconds = sec_end_elapsed
-            result.duration_seconds = sec_duration
+            result.start_elapsed_seconds = step_start_elapsed
+            result.end_elapsed_seconds = step_end_elapsed
+            result.duration_seconds = step_duration
 
-            section_results.append({
-                "section_number": result.section_number,
-                "section_name": _sanitize_log_text(result.section_name),
+            step_results.append({
+                "step_order": result.step_order,
+                "step_key": _sanitize_log_text(result.step_key),
+                "step_label": _sanitize_log_text(result.step_label),
                 "start_elapsed_seconds": result.start_elapsed_seconds,
                 "end_elapsed_seconds": result.end_elapsed_seconds,
                 "duration_seconds": result.duration_seconds,
@@ -892,13 +935,13 @@ class PearlsSixSectionDebriefPipeline:
                 ),
                 "variance_interpretation": timing_summary.variance_interpretation,
             },
-            "sections": section_results,
+            "pearls_steps": step_results,
             "utterances": [
                 {
                     "timestamp_str": _sanitize_log_text(u.timestamp_str),
                     "elapsed_seconds": u.elapsed_seconds,
                     "text": _sanitize_log_text(u.text),
-                    "section_id": u.section_id,
+                    "pearls_step": _sanitize_log_text(u.pearls_step) if u.pearls_step else None,
                 }
                 for u in utterances
             ],
@@ -909,30 +952,30 @@ class PearlsSixSectionDebriefPipeline:
 #        FORMAT SAFE HTML SUMMARY (OPTIONAL OUTPUT HELPER)
 #
 #        @param payload (Dict[str, Any]): Output dictionary returned by
-#               `PearlsSixSectionDebriefPipeline.run_all_sections(...)`.
+#               `PearlsDebriefEvaluationPipeline.run_all_pearls_steps(...)`.
 #        @return str: HTML-escaped summary snippet safe for browser display.
 #        @note: Escapes all dynamic text via `html.escape()` before embedding
 #        into markup, matching the XSS-safe pattern in `skills_engine.py`.
 # - ************************************************* */
 def format_safe_html_summary(payload: Dict[str, Any]) -> str:
-    """Renders an XSS-safe HTML summary of timing and the 6 sections."""
+    """Renders an XSS-safe HTML summary of timing and PEARLS steps."""
     timing = payload.get("timing_summary", {})
-    sections = payload.get("sections", [])
+    steps = payload.get("pearls_steps", [])
 
     start_clk = html.escape(str(timing.get("session_start_clock", "N/A")))
     end_clk = html.escape(str(timing.get("session_end_clock", "N/A")))
     elapsed_hms = html.escape(str(timing.get("total_elapsed_hms", "00:00:00")))
     variance_txt = html.escape(str(timing.get("variance_interpretation", "N/A")))
 
-    section_items: List[str] = []
-    for sec in sections:
-        sec_num = html.escape(str(sec.get("section_number", "")))
-        sec_name = html.escape(str(sec.get("section_name", "")))
-        sec_status = html.escape(str(sec.get("status", "")))
-        sec_dur = html.escape(str(sec.get("duration_seconds", 0.0)))
-        section_items.append(
-            f"<li><strong>Section {sec_num} — {sec_name}:</strong> "
-            f"{sec_status} (hook runtime: {sec_dur}s)</li>"
+    step_items: List[str] = []
+    for step in steps:
+        step_key = html.escape(str(step.get("step_key", "")))
+        step_label = html.escape(str(step.get("step_label", "")))
+        step_status = html.escape(str(step.get("status", "")))
+        step_dur = html.escape(str(step.get("duration_seconds", 0.0)))
+        step_items.append(
+            f"<li><strong><code>{step_key}</code> ({step_label}):</strong> "
+            f"{step_status} (hook runtime: {step_dur}s)</li>"
         )
 
     return (
@@ -941,7 +984,7 @@ def format_safe_html_summary(payload: Dict[str, Any]) -> str:
         f"<p><strong>Start:</strong> {start_clk} | <strong>End:</strong> {end_clk} | "
         f"<strong>Total Elapsed:</strong> {elapsed_hms}</p>"
         f"<p><strong>Time vs. Allocated:</strong> {variance_txt}</p>"
-        f"<ul>{''.join(section_items)}</ul>"
+        f"<ul>{''.join(step_items)}</ul>"
         "</div>"
     )
 
@@ -956,7 +999,7 @@ def format_safe_html_summary(payload: Dict[str, Any]) -> str:
 #        decide on your target time), and print the JSON skeleton output.
 # - ************************************************* */
 def main() -> None:
-    """Runs a demonstration of the PEARLS 6-section debriefing skeleton."""
+    """Runs a demonstration of the PEARLS step debriefing skeleton."""
     ingestor = DebriefAudioIngestor(
         sample_rate=DEFAULT_TARGET_SAMPLE_RATE,
         silence_duration_ms=800,
@@ -965,7 +1008,7 @@ def main() -> None:
         max_buffer_seconds=12.0,
         debug=True,
     )
-    pipeline = PearlsSixSectionDebriefPipeline()
+    pipeline = PearlsDebriefEvaluationPipeline()
 
     # Set this later once you determine the required/allocated debrief time in seconds
     # (for example, `required_allocated_seconds: Optional[float] = 1200.0` for 20 minutes).
@@ -983,7 +1026,7 @@ def main() -> None:
     utterances: List[TimestampedUtterance] = []
     _ = ingestor  # Keep reference clear for when Option A or Option B is enabled.
 
-    output_payload = pipeline.run_all_sections(
+    output_payload = pipeline.run_all_pearls_steps(
         start_dt=start_dt,
         end_dt=end_dt,
         utterances=utterances,
