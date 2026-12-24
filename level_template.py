@@ -1,12 +1,12 @@
 # /* *************************************************
-#        PEARLS LEVEL DICTIONARY TEMPLATE (`level_dict_template.py`)
+#        PEARLS SCENARIO TEMPLATE (`level_template.py`)
 #
-#        @note: Editable Python template file that you can pass directly
+#        @note: Single editable Python template file passed directly
 #        to `PEARLS_json_builder.py` via the command line:
-#            python PEARLS_json_builder.py level_dict_template.py
+#            python PEARLS_json_builder.py level_template.py
 #
-#        Edit `TITLE`, `REQUIRED_ALLOCATED_SECONDS`, and
-#        `STEP_LEVELS_OVERRIDE` below for any of the 6 PEARLS steps.
+#        Edit `TITLE`, `REQUIRED_ALLOCATED_SECONDS`,
+#        `STEP_ALLOCATED_SECONDS`, and `STEP_LEVELS_OVERRIDE` here.
 #        Each step can have just `"L1"` or as many `"L1"`, `"L2"`,
 #        `"L3"`, ... levels as needed.
 # - ************************************************* */
@@ -14,8 +14,18 @@ from typing import Dict, List, Optional
 
 TITLE = "SIM Scenario Pediatric Asthma Debrief Evaluator using PEARLS"
 
-# Optional: set a float/int in seconds later (e.g., 1200.0 for 20 min) or keep None.
+# Total target time for the full debrief session (in seconds), or None.
 REQUIRED_ALLOCATED_SECONDS: Optional[float] = None
+
+# Per-step target times (in seconds) for each PEARLS step, or None per step.
+STEP_ALLOCATED_SECONDS: Dict[str, Optional[float]] = {
+    "setting_the_scene_step": None,
+    "reactions_step": None,
+    "description_step": None,
+    "analysis_step": None,
+    "summary_application_step": None,
+    "pacing_time_allocation_step": None,
+}
 
 STEP_LEVELS_OVERRIDE: Dict[str, Dict[str, List[str]]] = {
     "setting_the_scene_step": {

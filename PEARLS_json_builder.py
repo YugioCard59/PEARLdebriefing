@@ -42,8 +42,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 #        @var MAX_TEMPLATE_BYTES (int): Safety cap (1 MB) for `.py`
 #             template files passed into the builder.
 #        @var DEFAULT_DEBRIEF_TITLE (str): Default title for the generic
-#             PEARLS evaluation JSON skeleton. 
-#       ! User updates Title and levels from level_template.py !
+#             PEARLS evaluation JSON skeleton.
 # - ************************************************* */
 PEARLS_JSONS_DIR_NAME = "PEARLS_jsons"
 SCENARIO_FILE_PREFIX = "json_scenario"
@@ -78,7 +77,6 @@ def _sanitize_text(raw_value: Any) -> str:
 #                `{"L1": []}` when `levels` is `None` or empty.
 #        @raises ValueError: If a level key does not match `L<positive int>`
 #                or a value is not a list.
-#       Validates user input
 # - ************************************************* */
 def _normalize_keyword_levels(
     levels: Optional[Dict[str, List[str]]] = None,
@@ -106,6 +104,24 @@ def _normalize_keyword_levels(
         parsed_by_num.setdefault(level_num, []).extend(cleaned_items)
 
     return {f"L{lvl}": parsed_by_num[lvl] for lvl in sorted(parsed_by_num.keys())}
+
+
+# /* *************************************************
+#        VALIDATE NON-NEGATIVE DURATION (INTERNAL HELPER)
+#
+#        @param raw_seconds (Any): Duration value in seconds or `None`.
+#        @param field_name (str): Field label used in validation errors.
+#        @return Optional[float]: Validated float seconds or `None`.
+#        @raises ValueError: If value is a boolean, non-numeric, or `< 0`.
+# - ************************************************* */
+def _normalize_optional_seconds(raw_seconds: Any, field_name: str) -> Optional[float]:
+    if raw_seconds is None:
+        return None
+    if isinstance(raw_seconds, bool) or not isinstance(raw_seconds, (int, float)):
+        raise ValueError(f"{field_name} must be a number or None.")
+    if raw_seconds < 0:
+        raise ValueError(f"{field_name} cannot be negative.")
+    return float(raw_seconds)
 
 
 # /* *************************************************
@@ -251,8 +267,8 @@ def get_next_scenario_filename(pearls_dir: Path) -> Tuple[int, str]:
 #        @param raw_template_path (str | Path): Path to a user-edited `.py`
 #               template file.
 #        @return Dict[str, Any]: Extracted template settings containing
-#                `title`, `required_allocated_seconds`, and
-#                `step_levels_override`.
+#                `title`, `required_allocated_seconds`,
+#                `step_allocated_seconds`, and `step_levels_override`.
 # - ************************************************* */
 def load_python_template_config(raw_template_path: str | Path) -> Dict[str, Any]:
     cleaned_path = _sanitize_text(raw_template_path).strip('"').strip("'")
@@ -280,15 +296,27 @@ def load_python_template_config(raw_template_path: str | Path) -> Dict[str, Any]
     spec.loader.exec_module(module)
 
     clean_title = _sanitize_text(getattr(module, "TITLE", DEFAULT_DEBRIEF_TITLE)) or DEFAULT_DEBRIEF_TITLE
+    allocated_seconds = _normalize_optional_seconds(
+        getattr(module, "REQUIRED_ALLOCATED_SECONDS", None),
+        "REQUIRED_ALLOCATED_SECONDS in template",
+    )
 
-    raw_allocated = getattr(module, "REQUIRED_ALLOCATED_SECONDS", None)
-    allocated_seconds: Optional[float] = None
-    if raw_allocated is not None:
-        if isinstance(raw_allocated, bool) or not isinstance(raw_allocated, (int, float)):
-            raise ValueError("REQUIRED_ALLOCATED_SECONDS in template must be a number or None.")
-        if raw_allocated < 0:
-            raise ValueError("REQUIRED_ALLOCATED_SECONDS in template cannot be negative.")
-        allocated_seconds = float(raw_allocated)
+    raw_step_times = getattr(module, "STEP_ALLOCATED_SECONDS", {}) or {}
+    if not isinstance(raw_step_times, dict):
+        raise ValueError("STEP_ALLOCATED_SECONDS in template must be a dictionary.")
+
+    validated_step_times: Dict[str, Optional[float]] = {}
+    for step_key, raw_sec in raw_step_times.items():
+        clean_key = _sanitize_text(step_key)
+        if clean_key not in VALID_PEARLS_STEP_KEYS:
+            allowed_list = ", ".join(sorted(VALID_PEARLS_STEP_KEYS))
+            raise ValueError(
+                f"Unknown PEARLS step key '{clean_key}' in STEP_ALLOCATED_SECONDS. "
+                f"Expected one of: {allowed_list}."
+            )
+        validated_step_times[clean_key] = _normalize_optional_seconds(
+            raw_sec, f"STEP_ALLOCATED_SECONDS['{clean_key}']"
+        )
 
     raw_overrides = getattr(module, "STEP_LEVELS_OVERRIDE", {}) or {}
     if not isinstance(raw_overrides, dict):
@@ -308,6 +336,7 @@ def load_python_template_config(raw_template_path: str | Path) -> Dict[str, Any]
     return {
         "title": clean_title,
         "required_allocated_seconds": allocated_seconds,
+        "step_allocated_seconds": validated_step_times,
         "step_levels_override": validated_overrides,
     }
 
@@ -352,6 +381,8 @@ def _atomic_write_json(output_filepath: Path, payload: Dict[str, Any]) -> None:
 #        @param title (str): Rubric title.
 #        @param required_allocated_seconds (Optional[float]): Target debrief
 #               duration in seconds, or `None`.
+#        @param step_allocated_seconds (Optional[Dict[str, Optional[float]]]):
+#               Optional per-step mapping of `step_key -> seconds | None`.
 #        @param step_levels_override (Optional[Dict[str, Dict[str, List[str]]]]):
 #               Optional per-step mapping of `step_key -> {"L1": [...], ...}`.
 #        @return Dict[str, Any]: PEARLS JSON structure ready for evaluation.
@@ -360,13 +391,18 @@ def build_pearls_skeleton_payload(
     doc_id: str = "json_scenario1",
     title: str = DEFAULT_DEBRIEF_TITLE,
     required_allocated_seconds: Optional[float] = None,
+    step_allocated_seconds: Optional[Dict[str, Optional[float]]] = None,
     step_levels_override: Optional[Dict[str, Dict[str, List[str]]]] = None,
 ) -> Dict[str, Any]:
     overrides = step_levels_override if isinstance(step_levels_override, dict) else {}
+    step_times = step_allocated_seconds if isinstance(step_allocated_seconds, dict) else {}
     sections = [
         {
             "pearls_step": key,
             "section_title": sec_title,
+            "allocated_seconds": _normalize_optional_seconds(
+                step_times.get(key), f"step_allocated_seconds['{key}']"
+            ),
             "steps": [
                 {
                     "step_id": idx,
@@ -384,7 +420,9 @@ def build_pearls_skeleton_payload(
         "summary": "Generic PEARLS simulation debriefing evaluation skeleton.",
         "citations": "PEARLS Healthcare Debriefing Framework",
         "version": "1.0",
-        "required_allocated_seconds": required_allocated_seconds,
+        "required_allocated_seconds": _normalize_optional_seconds(
+            required_allocated_seconds, "required_allocated_seconds"
+        ),
         "sections": sections,
     }
 
@@ -395,6 +433,8 @@ def build_pearls_skeleton_payload(
 #        @param title (str): Rubric title.
 #        @param required_allocated_seconds (Optional[float]): Target debrief
 #               duration in seconds, or `None`.
+#        @param step_allocated_seconds (Optional[Dict[str, Optional[float]]]):
+#               Optional per-step mapping of `step_key -> seconds | None`.
 #        @param step_levels_override (Optional[Dict[str, Dict[str, List[str]]]]):
 #               Optional per-step mapping of `step_key -> {"L1": [...], ...}`.
 #        @return Optional[Path]: Path to written `json_scenario<N>.json` in
@@ -403,6 +443,7 @@ def build_pearls_skeleton_payload(
 def write_pearls_skeleton_json(
     title: str = DEFAULT_DEBRIEF_TITLE,
     required_allocated_seconds: Optional[float] = None,
+    step_allocated_seconds: Optional[Dict[str, Optional[float]]] = None,
     step_levels_override: Optional[Dict[str, Dict[str, List[str]]]] = None,
 ) -> Optional[Path]:
     pearls_dir = create_pearls_jsons_directory()
@@ -416,6 +457,7 @@ def write_pearls_skeleton_json(
         doc_id=output_filepath.stem,
         title=title,
         required_allocated_seconds=required_allocated_seconds,
+        step_allocated_seconds=step_allocated_seconds,
         step_levels_override=step_levels_override,
     )
 
@@ -440,6 +482,7 @@ def build_from_python_template(template_path: str | Path) -> Optional[Path]:
     return write_pearls_skeleton_json(
         title=loaded["title"],
         required_allocated_seconds=loaded["required_allocated_seconds"],
+        step_allocated_seconds=loaded["step_allocated_seconds"],
         step_levels_override=loaded["step_levels_override"],
     )
 
